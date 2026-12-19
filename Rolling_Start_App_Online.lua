@@ -1,18 +1,23 @@
 -- Rolling_Start_App_Online.lua (CSP Online Script for AssettoServer)
--- Parity dengan versi Offline terbaru (v4_Spa098 / v5_NewIcon)
+-- Parity dengan versi Offline terbaru (v4_Spa098 / v5_NewIcon) + Staggered Grid Release
 -- Skema Penalti Ketat LMU/WEC:
+--   - Staggered Grid Hold: Mobil ditahan di grid sampai giliran posisinya (jeda 1.5s per posisi dari P1)
+--   - Phase 1 (Single-File, 0.0 - 0.67): maks 100 km/h
+--   - Phase 2 (Double-File & Maintain Speed, 0.67 - 1.0): maks 60 km/h (standar FIA WEC)
 --   - Jump Start (default >= 0.92, khusus semua layout Spa >= 0.98) -> Stop & Go 10s
 --   - Overtake di Formation Lap (>= 5s warning) -> Drive-Through
 --   - Wajib kunjungan pit terpisah, Anti-Teleport (pCar.isInPit), 3 lap pasca-Lap 1 -> DSQ
 
 local SPEED_LIMIT_P1 = 100.0 -- km/h saat single-file (0.0 - 0.67)
-local SPEED_LIMIT_P2 = 70.0  -- km/h saat double-file & maintain speed (0.67 - 1.0)
+local SPEED_LIMIT_P2 = 60.0  -- km/h saat double-file & maintain speed (0.67 - 1.0, standar WEC)
+local GRID_RELEASE_STEP = 1.5 -- jeda lepas per posisi dari grid (detik)
 local SG_HOLD_TIME   = 10.0  -- detik Stop & Go
 local MAX_PEN_LAPS   = 3     -- maksimal lap sebelum DSQ
 
 local rollingStartComplete      = false
 local hasEnteredPhase2          = false
 local lockedStartPos            = nil
+local sessionStartTimer         = 0.0
 local playerLap1Anchored        = false
 local playerPenaltyAnchorLap    = 1
 
@@ -53,6 +58,7 @@ local function resetAllStates()
   rollingStartComplete   = false
   hasEnteredPhase2       = false
   lockedStartPos         = nil
+  sessionStartTimer      = 0.0
   playerLap1Anchored     = false
   playerPenaltyAnchorLap = 1
 
@@ -116,6 +122,16 @@ function script.update(dt)
     lockedStartPos = pCar.racePosition
   end
 
+  sessionStartTimer = sessionStartTimer + dt
+
+  -- Staggered Grid Release: tahan mobil di grid sampai giliran posisinya maju
+  local myReleaseTime = math.max(0, (lockedStartPos - 1) * GRID_RELEASE_STEP)
+  local isWaitingGridRelease = (not rollingStartComplete) and (sessionStartTimer < myReleaseTime)
+  if isWaitingGridRelease then
+    physics.forceUserThrottleFor(0.1, 0.0)
+    physics.forceUserBrakesFor(0.1, 1.0)
+  end
+
   local p1Car = getP1Car()
   local p1Prog = (p1Car and p1Car.splinePosition) or pCar.splinePosition
   local playerProg = pCar.splinePosition
@@ -172,8 +188,8 @@ function script.update(dt)
       jumpStartHoldTimer = 0.0
     end
 
-    -- Deteksi Overtake di Formation Lap -> Drive-Through saat Green Flag
-    if lockedStartPos and pCar.racePosition < lockedStartPos then
+    -- Deteksi Overtake di Formation Lap -> Drive-Through saat Green Flag (setelah lepas dari grid)
+    if (not isWaitingGridRelease) and lockedStartPos and pCar.racePosition < lockedStartPos then
       penaltyWarning = true
       penaltyTargetPos = lockedStartPos
       penaltyWarningTimer = penaltyWarningTimer + dt
@@ -266,6 +282,9 @@ function script.drawUI()
   local screenW = sim.windowWidth
   local txt, bgCol, txtCol = nil, rgbm(0.1, 0.1, 0.1, 0.9), rgbm(1, 1, 1, 1)
 
+  local myReleaseTime = lockedStartPos and math.max(0, (lockedStartPos - 1) * GRID_RELEASE_STEP) or 0
+  local isWaitingGridRelease = (not rollingStartComplete) and sim.isSessionStarted and (sessionStartTimer < myReleaseTime)
+
   if disqualified then
     txt = string.format("DISQUALIFIED - %s", disqualifiedReason)
     bgCol = rgbm(0.82, 0.06, 0.06, 0.98)
@@ -294,6 +313,11 @@ function script.drawUI()
     local lapsLeft = math.max(1, MAX_PEN_LAPS - lapsElapsed)
     txt = string.format("OVERTAKE! DRIVE-THROUGH (%d LAP LEFT)", lapsLeft)
     bgCol = (math.sin(os.clock() * 8) > 0) and rgbm(0.95, 0.42, 0.0, 0.98) or rgbm(0.65, 0.25, 0.0, 0.95)
+  elseif isWaitingGridRelease then
+    local rem = math.max(0.0, myReleaseTime - sessionStartTimer)
+    txt = string.format("HOLD GRID (P%d) - RELEASE IN %.1fs", lockedStartPos or 1, rem)
+    bgCol = rgbm(0.90, 0.15, 0.15, 0.95)
+    txtCol = rgbm(1, 1, 1, 1)
   elseif (not rollingStartComplete) and overtakePenaltyPending then
     txt = "DRIVE-THROUGH PENALTY AT GREEN FLAG"
     bgCol = rgbm(0.95, 0.45, 0.0, 0.98)
