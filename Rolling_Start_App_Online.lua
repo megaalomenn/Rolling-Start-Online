@@ -1,15 +1,6 @@
--- Rolling_Start_App_Online.lua (CSP Online Script for AssettoServer)
--- Parity dengan versi Offline terbaru (v4_Spa098 / v5_NewIcon) + Staggered Grid Release
--- Skema Penalti Ketat LMU/WEC:
---   - Staggered Grid Hold: Mobil ditahan di grid sampai giliran posisinya (jeda 1.5s per posisi dari P1)
---   - Phase 1 (Single-File, 0.0 - 0.67): maks 100 km/h
---   - Phase 2 (Double-File & Maintain Speed, 0.67 - 1.0): maks 60 km/h (standar FIA WEC)
---   - Jump Start (default >= 0.92, khusus semua layout Spa >= 0.98) -> Stop & Go 10s
---   - Overtake di Formation Lap (>= 5s warning) -> Drive-Through
---   - Wajib kunjungan pit terpisah, Anti-Teleport (pCar.isInPit), 3 lap pasca-Lap 1 -> DSQ
-
+-- Rolling_Start_App_Online.lua (CSP Online Client Script - Safe Sandbox Edition)
 local SPEED_LIMIT_P1 = 100.0 -- km/h saat single-file (0.0 - 0.67)
-local SPEED_LIMIT_P2 = 60.0  -- km/h saat double-file & maintain speed (0.67 - 1.0, standar WEC)
+local SPEED_LIMIT_P2 = 60.0  -- km/h saat double-file & maintain speed (0.67 - 1.0)
 local GRID_RELEASE_STEP = 1.5 -- jeda lepas per posisi dari grid (detik)
 local SG_HOLD_TIME   = 10.0  -- detik Stop & Go
 local MAX_PEN_LAPS   = 3     -- maksimal lap sebelum DSQ
@@ -20,6 +11,7 @@ local lockedStartPos            = nil
 local sessionStartTimer         = 0.0
 local playerLap1Anchored        = false
 local playerPenaltyAnchorLap    = 1
+local uiBlinkTimer              = 0.0
 
 local penaltyWarning            = false
 local penaltyWarningTimer       = 0.0
@@ -47,6 +39,19 @@ local disqualified              = false
 local disqualifiedReason        = ""
 
 local lastSessionIndex          = -1
+
+-- Helper aman agar tidak crash jika CSP online membatasi physics API
+local function safeForceThrottle(dur, val)
+  if physics and physics.forceUserThrottleFor then
+    pcall(physics.forceUserThrottleFor, dur, val)
+  end
+end
+
+local function safeForceBrakes(dur, val)
+  if physics and physics.forceUserBrakesFor then
+    pcall(physics.forceUserBrakesFor, dur, val)
+  end
+end
 
 local function IsSpaTrack()
   local trackID = ac.getTrackID()
@@ -100,8 +105,9 @@ local function getP1Car()
 end
 
 function script.update(dt)
+  uiBlinkTimer = uiBlinkTimer + dt
   local sim = ac.getSim()
-  if not sim.isOnlineRace then return end
+  if not sim then return end
 
   local pCar = ac.getCar(0)
   if not pCar then return end
@@ -114,22 +120,25 @@ function script.update(dt)
 
   if not sim.isSessionStarted then
     resetAllStates()
-    lockedStartPos = pCar.racePosition
+    if pCar.racePosition and pCar.racePosition > 0 then
+      lockedStartPos = pCar.racePosition
+    end
     return
   end
 
-  if not lockedStartPos then
+  if (not lockedStartPos or lockedStartPos <= 0) and pCar.racePosition and pCar.racePosition > 0 then
     lockedStartPos = pCar.racePosition
   end
 
   sessionStartTimer = sessionStartTimer + dt
 
-  -- Staggered Grid Release: tahan mobil di grid sampai giliran posisinya maju
-  local myReleaseTime = math.max(0, (lockedStartPos - 1) * GRID_RELEASE_STEP)
+  -- Staggered Grid Release
+  local pos = lockedStartPos or 1
+  local myReleaseTime = math.max(0, (pos - 1) * GRID_RELEASE_STEP)
   local isWaitingGridRelease = (not rollingStartComplete) and (sessionStartTimer < myReleaseTime)
   if isWaitingGridRelease then
-    physics.forceUserThrottleFor(0.1, 0.0)
-    physics.forceUserBrakesFor(0.1, 1.0)
+    safeForceThrottle(0.1, 0.0)
+    safeForceBrakes(0.1, 1.0)
   end
 
   local p1Car = getP1Car()
@@ -152,7 +161,7 @@ function script.update(dt)
     end
   end
 
-  -- Anchor Lap 1 (formation lap tidak ikut memotong jatah penalti)
+  -- Anchor Lap 1
   if rollingStartComplete then
     local curP = pCar.lapCount or 0
     if not playerLap1Anchored and curP >= 1 then
@@ -188,8 +197,7 @@ function script.update(dt)
       jumpStartHoldTimer = 0.0
     end
 
-    -- Deteksi Overtake di Formation Lap -> Drive-Through saat Green Flag (setelah lepas dari grid)
-    if (not isWaitingGridRelease) and lockedStartPos and pCar.racePosition < lockedStartPos then
+    if (not isWaitingGridRelease) and lockedStartPos and lockedStartPos > 0 and pCar.racePosition < lockedStartPos then
       penaltyWarning = true
       penaltyTargetPos = lockedStartPos
       penaltyWarningTimer = penaltyWarningTimer + dt
@@ -215,7 +223,7 @@ function script.update(dt)
       elseif pCar.speedKmh < 2.0 then
         sgServing = true
         sgTimer = math.max(0.0, sgTimer - dt)
-        physics.forceUserThrottleFor(0.1, 0.0)
+        safeForceThrottle(0.1, 0.0)
         if sgTimer <= 0.0 then
           sgActive = false
           sgCompleted = true
@@ -238,7 +246,7 @@ function script.update(dt)
     end
   end
 
-  -- Update Drive-Through (Wajib kunjungan pit terpisah dari S&G, Anti-Teleport)
+  -- Update Drive-Through
   if dtActive and not dtCompleted and not disqualified then
     local curLap = pCar.lapCount or 0
     if pCar.isInPit or sgActive or sgServing then
@@ -270,25 +278,26 @@ function script.update(dt)
 
   if sgNoticeTimer > 0 then sgNoticeTimer = math.max(0, sgNoticeTimer - dt) end
   if dtNoticeTimer > 0 then dtNoticeTimer = math.max(0, dtNoticeTimer - dt) end
-  if disqualified then physics.forceUserThrottleFor(0.1, 0.0) end
+  if disqualified then safeForceThrottle(0.1, 0.0) end
 end
 
 function script.drawUI()
   local sim = ac.getSim()
-  if not sim.isOnlineRace then return end
+  if not sim then return end
   local pCar = ac.getCar(0)
   if not pCar then return end
 
   local screenW = sim.windowWidth
   local txt, bgCol, txtCol = nil, rgbm(0.1, 0.1, 0.1, 0.9), rgbm(1, 1, 1, 1)
 
-  local myReleaseTime = lockedStartPos and math.max(0, (lockedStartPos - 1) * GRID_RELEASE_STEP) or 0
+  local pos = lockedStartPos or 1
+  local myReleaseTime = math.max(0, (pos - 1) * GRID_RELEASE_STEP)
   local isWaitingGridRelease = (not rollingStartComplete) and sim.isSessionStarted and (sessionStartTimer < myReleaseTime)
 
   if disqualified then
     txt = string.format("DISQUALIFIED - %s", disqualifiedReason)
     bgCol = rgbm(0.82, 0.06, 0.06, 0.98)
-    txtCol = (math.sin(os.clock() * 10) > 0) and rgbm(1, 1, 1, 1) or rgbm(0, 0, 0, 1)
+    txtCol = (math.sin(uiBlinkTimer * 10) > 0) and rgbm(1, 1, 1, 1) or rgbm(0, 0, 0, 1)
   elseif sgNoticeTimer > 0 then
     txt = "STOP & GO SERVED - GO!"
     bgCol = rgbm(0.05, 0.68, 0.16, 0.98)
@@ -306,16 +315,16 @@ function script.drawUI()
       bgCol = rgbm(0.85, 0.10, 0.10, 0.98)
     else
       txt = string.format("JUMP START! STOP & GO 10s (%d LAP LEFT)", lapsLeft)
-      bgCol = (math.sin(os.clock() * 8) > 0) and rgbm(0.90, 0.08, 0.08, 0.98) or rgbm(0.55, 0.05, 0.05, 0.95)
+      bgCol = (math.sin(uiBlinkTimer * 8) > 0) and rgbm(0.90, 0.08, 0.08, 0.98) or rgbm(0.55, 0.05, 0.05, 0.95)
     end
   elseif dtActive then
     local lapsElapsed = (rollingStartComplete and playerLap1Anchored) and math.max(0, (pCar.lapCount or 0) - playerPenaltyAnchorLap) or 0
     local lapsLeft = math.max(1, MAX_PEN_LAPS - lapsElapsed)
     txt = string.format("OVERTAKE! DRIVE-THROUGH (%d LAP LEFT)", lapsLeft)
-    bgCol = (math.sin(os.clock() * 8) > 0) and rgbm(0.95, 0.42, 0.0, 0.98) or rgbm(0.65, 0.25, 0.0, 0.95)
+    bgCol = (math.sin(uiBlinkTimer * 8) > 0) and rgbm(0.95, 0.42, 0.0, 0.98) or rgbm(0.65, 0.25, 0.0, 0.95)
   elseif isWaitingGridRelease then
     local rem = math.max(0.0, myReleaseTime - sessionStartTimer)
-    txt = string.format("HOLD GRID (P%d) - RELEASE IN %.1fs", lockedStartPos or 1, rem)
+    txt = string.format("HOLD GRID (P%d) - RELEASE IN %.1fs", pos, rem)
     bgCol = rgbm(0.90, 0.15, 0.15, 0.95)
     txtCol = rgbm(1, 1, 1, 1)
   elseif (not rollingStartComplete) and overtakePenaltyPending then
